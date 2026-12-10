@@ -223,7 +223,7 @@ impl GuiApp<'_> {
                 ui.add(
                     egui::TextEdit::singleline(server_url_input)
                         .char_limit(2048)
-                        .hint_text("https://<unifi-domain>:8443")
+                        .hint_text("https://<unifi-domain>:8443 or :11443 (UniFi OS)")
                         .desired_width(f32::INFINITY)
                 );
                 ui.end_row();
