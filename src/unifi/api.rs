@@ -92,7 +92,7 @@ impl<'a> UnifiClient<'a> {
     ) -> Result<Self, UnifiAPIError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(Self::TIMEOUT_SECS))
-            .danger_accept_invalid_certs(accept_invalid_certs)
+            .tls_danger_accept_invalid_certs(accept_invalid_certs)
             .cookie_store(true)
             .build()
             .map_err(|source| UnifiAPIError::ClientError{ source })?;
@@ -113,7 +113,7 @@ impl<'a> UnifiClient<'a> {
     fn detect_unifi_os(server_url: &str, accept_invalid_certs: bool) -> Result<bool, UnifiAPIError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(Self::TIMEOUT_SECS))
-            .danger_accept_invalid_certs(accept_invalid_certs)
+            .tls_danger_accept_invalid_certs(accept_invalid_certs)
             .redirect(redirect::Policy::none())
             .build()
             .map_err(|source| UnifiAPIError::ClientError{ source })?;
