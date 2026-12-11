@@ -4,12 +4,12 @@ use super::devices::{
     ClientDevice, ClientDeviceActive, UnifiDeviceBasic, /*UnifiDeviceFull,*/ UnifiSite,
 };
 use reqwest::{
-    blocking::Client,
+    blocking::{Client, Response},
     header::{HeaderValue, REFERER},
-    redirect, StatusCode,
+    redirect, StatusCode
 };
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -75,64 +75,63 @@ pub(crate) enum UnifiAPIError {
 
 pub(crate) struct UnifiClient<'a> {
     client: Client,
-    server_url: &'a str,
     is_logged_in: bool,
-    // "" for a classic Network Application (e.g. :8443)
-    // "/proxy/network" for UniFi OS (UDM/UCG/Cloud Key Gen2+/UniFi OS Server)
-    api_prefix: &'static str,
-    // UniFi OS hands back a CSRF token at login; send it on every request
-    csrf_token: Option<HeaderValue>,
+    is_unifi_os: bool,
+    server_url: &'a str,
+    // unifi os responds with a CSRF token at login; send it on every request
+    csrf_token: Option<HeaderValue>
 }
 
-const UNIFI_OS_PREFIX: &str = "/proxy/network";
-
 impl<'a> UnifiClient<'a> {
+    const UNIFI_OS_PREFIX: &'static str = "/proxy/network";
+    const TIMEOUT_SECS: u64 = 15;
+
     pub(crate) fn new(
         server_url: &'a str,
         accept_invalid_certs: bool,
     ) -> Result<Self, UnifiAPIError> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(Self::TIMEOUT_SECS))
             .danger_accept_invalid_certs(accept_invalid_certs)
             .cookie_store(true)
             .build()
             .map_err(|source| UnifiAPIError::ClientError{ source })?;
-
-        let api_prefix = if Self::detect_unifi_os(server_url, accept_invalid_certs) {
-            UNIFI_OS_PREFIX
-        } else {
-            ""
-        };
+        let is_unifi_os = Self::detect_unifi_os(server_url, accept_invalid_certs)?;
 
         Ok(Self {
             client,
-            server_url,
             is_logged_in: false,
-            api_prefix,
-            csrf_token: None,
+            is_unifi_os,
+            server_url,
+            csrf_token: None
         })
     }
 
-    /// UniFi OS answers `GET /` with 200 (it serves its own login page),
-    /// while a classic Network Application answers with a redirect to `/manage`.
-    /// Same check other UniFi API libraries (e.g. aiounifi) use.
-    fn detect_unifi_os(server_url: &str, accept_invalid_certs: bool) -> bool {
-        let Ok(probe) = Client::builder()
-            .timeout(Duration::from_secs(10))
+    /// unifi os responds to `GET /` with 200 (login page)
+    /// legacy unifi network application responds with a redirect to `/manage`
+    /// same check used by other unifi api libraries (e.g. aiounifi)
+    fn detect_unifi_os(server_url: &str, accept_invalid_certs: bool) -> Result<bool, UnifiAPIError> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(Self::TIMEOUT_SECS))
             .danger_accept_invalid_certs(accept_invalid_certs)
             .redirect(redirect::Policy::none())
             .build()
-        else {
-            return false;
-        };
-        match probe.get(format!("{}/", server_url)).send() {
+            .map_err(|source| UnifiAPIError::ClientError{ source })?;
+
+        let is_unifi_os = match client.get(format!("{}/", server_url)).send() {
             Ok(resp) => resp.status() == StatusCode::OK,
-            Err(_) => false,
-        }
+            Err(_) => false
+        };
+        Ok(is_unifi_os)
     }
 
-    pub(crate) fn is_unifi_os(&self) -> bool {
-        !self.api_prefix.is_empty()
+    fn build_url_api_path(&self, endpoint_path: &str) -> Box<str> {
+        assert!(endpoint_path.starts_with('/'));
+        if self.is_unifi_os{
+            format!("{}{}/api{}", self.server_url, Self::UNIFI_OS_PREFIX, endpoint_path).into_boxed_str()
+        } else {
+            format!("{}/api{}", self.server_url, endpoint_path).into_boxed_str()
+        }
     }
 
     pub(crate) fn is_logged_in(&self) -> bool {
@@ -148,15 +147,18 @@ impl<'a> UnifiClient<'a> {
         login_data.insert("username", username);
         login_data.insert("password", password);
 
-        let mut login_result = self.send_login(&login_data);
-
-        // if detection guessed wrong (e.g. something in front of the controller
-        // changed the response to `GET /`), the login endpoint 404s; try the other style
-        if matches!(&login_result, Ok(r) if r.status() == StatusCode::NOT_FOUND) {
-            self.api_prefix = if self.is_unifi_os() { "" } else { UNIFI_OS_PREFIX };
-            login_result = self.send_login(&login_data);
-        }
-        let url = self.login_url();
+        let login_url_path = if self.is_unifi_os {
+            "/auth/login"
+        } else {
+            "/login"
+        };
+        let url = format!("{}/api{}", self.server_url, login_url_path).into_boxed_str();
+        let login_result = self
+            .client
+            .post(url.as_ref())
+            .header(REFERER, "/login")
+            .json(&login_data)
+            .send();
 
         {
             // zeroize the user entered data for security
@@ -169,26 +171,28 @@ impl<'a> UnifiClient<'a> {
         };
 
         let login = {
-            let login_response = login_result
+            let mut login_resp = login_result
                 .map_err(|source| UnifiAPIError::ReqwestError {
                     source,
                 })?;
-            // classic controller returns HTTP 400 for bad creds, UniFi OS returns 401
+
+            // legacy controller returns http 400 for bad creds, unifi os returns 401
             if matches!(
-                login_response.status(),
+                login_resp.status(),
                 StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED
             ) {
                 return Err(UnifiAPIError::LoginAuthenticationError { url });
             }
-            if let Some(token) = login_response.headers().get("x-csrf-token") {
-                self.csrf_token = Some(token.clone());
+
+            if let Some(token) = login_resp.headers_mut().remove("x-csrf-token") {
+                self.csrf_token = Some(token);
             }
-            login_response
+
+            login_resp
                 .error_for_status()
-                .map_err(|source| UnifiAPIError::ReqwestError {
-                    source,
-                })?
+                .map_err(|source| UnifiAPIError::ReqwestError { source })?
         };
+
         if login.status().is_success() {
             self.is_logged_in = true;
             Ok(())
@@ -197,68 +201,38 @@ impl<'a> UnifiClient<'a> {
         }
     }
 
-    fn login_url(&self) -> Box<str> {
-        if self.is_unifi_os() {
-            format!("{}/api/auth/login", self.server_url).into_boxed_str()
-        } else {
-            format!("{}/api/login", self.server_url).into_boxed_str()
-        }
-    }
-
-    fn send_login(
-        &self,
-        login_data: &HashMap<&str, &mut str>,
-    ) -> reqwest::Result<reqwest::blocking::Response> {
-        self.client
-            .post(self.login_url().as_ref())
-            .header(REFERER, "/login")
-            .json(login_data)
-            .send()
-    }
-
-    /// base URL for Network Application API calls
-    fn api_base(&self) -> String {
-        format!("{}{}", self.server_url, self.api_prefix)
-    }
-
     fn api_call(
-        &mut self,
+        &self,
         url: &str,
-    ) -> Result<reqwest::blocking::Response, UnifiAPIError> {
+    ) -> Result<Response, UnifiAPIError> {
         let mut req = self.client.get(url);
         if let Some(token) = &self.csrf_token {
-            req = req.header("X-CSRF-Token", token.clone());
+            req = req.header("X-CSRF-Token", token);
         }
-        let resp = req
-            .send()
-            .map_err(|source| UnifiAPIError::ReqwestError {
-                source
-            })?
-            .error_for_status()
-            .map_err(|source| UnifiAPIError::ReqwestError {
-                source
-            })?;
-        Ok(resp)
+
+        req.send()
+            .and_then(Response::error_for_status)
+            .map_err(|source| UnifiAPIError::ReqwestError { source })
     }
 
-    pub(crate) fn get_sites(&mut self) -> Result<Vec<UnifiSite>, UnifiAPIError> {
-        let url = format!("{}/api/self/sites", self.api_base()).into_boxed_str();
-        let resp = self.api_call(&url)?;
-        let sites: UnifiSitesResp = simd_json::serde::from_reader(resp)
+    pub(crate) fn get_sites(&self) -> Result<Vec<UnifiSite>, UnifiAPIError> {
+        let url = self.build_url_api_path("/self/sites");
+        let mut resp = self.api_call(&url)?;
+        let sites: UnifiSitesResp = simd_json::serde::from_reader(&mut resp)
             .map_err(|source| UnifiAPIError::JsonError { url, source })?;
         Ok(sites.data)
     }
 
     pub(crate) fn get_site_devices_basic(
-        &mut self,
+        &self,
         site_code: &str,
     ) -> Result<Vec<UnifiDeviceBasic>, UnifiAPIError> {
-        let url =
-            format!("{}/api/s/{}/stat/device-basic", self.api_base(), site_code).into_boxed_str();
-        let resp = self.api_call(&url)?;
-        let site_unifi_devices_basic: UnifiDevicesBasicResp =
-            simd_json::serde::from_reader(resp)
-                .map_err(|source| UnifiAPIError::JsonError { url, source })?;
+        let url = self.build_url_api_path(
+            format!("/s/{}/stat/device-basic", site_code).as_str()
+        );
+        let mut resp = self.api_call(&url)?;
+        let site_unifi_devices_basic: UnifiDevicesBasicResp = simd_json::serde::from_reader(&mut resp)
+            .map_err(|source| UnifiAPIError::JsonError { url, source })?;
         Ok(site_unifi_devices_basic.data)
     }
 

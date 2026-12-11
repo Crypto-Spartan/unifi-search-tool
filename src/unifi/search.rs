@@ -9,7 +9,7 @@ use crate::{
 use multiversion::multiversion;
 use zeroize::Zeroize;
 
-#[derive(Default, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct UnifiSearchInfo {
     pub username: String,
     pub password: String,
@@ -65,7 +65,7 @@ pub fn find_unifi_device(
         ref accept_invalid_certs,
     } = search_info;
 
-    let mut client = get_client_and_login(username, password, server_url, *accept_invalid_certs)?;
+    let client = get_client_and_login(username, password, server_url, *accept_invalid_certs)?;
 
     // check for cancel signal; if channel empty, move on
     if let Ok(v) = search_thread_channels.signal_rx.try_recv() {
