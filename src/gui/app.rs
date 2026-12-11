@@ -7,6 +7,7 @@ use crate::{
     unifi::search::{find_unifi_device, UnifiSearchInfo},
 };
 use std::thread;
+use reqwest::Url;
 use zeroize::Zeroize;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,7 +224,7 @@ impl GuiApp<'_> {
                 ui.add(
                     egui::TextEdit::singleline(server_url_input)
                         .char_limit(2048)
-                        .hint_text("https://<unifi-domain>:8443")
+                        .hint_text("https://<unifi-domain>:8443 or :11443 (UniFi OS)")
                         .desired_width(f32::INFINITY)
                 );
                 ui.end_row();
@@ -265,6 +266,8 @@ impl GuiApp<'_> {
             ref remember_pass_checked,
         } = gui_input_fields;
 
+        let server_url_result = Url::parse(server_url_input);
+
         // if any fields are empty, display error
         if username_input.is_empty()
         || password_input.is_empty()
@@ -282,6 +285,14 @@ impl GuiApp<'_> {
                 GuiError::new_standard(
                     "Invalid MAC Address",
                     Box::from("MAC Address must be formatted like XX:XX:XX:XX:XX:XX or XX-XX-XX-XX-XX-XX with hexadecimal characters only.")
+                )
+            ));
+        // if unable to parse url
+        } else if server_url_result.is_err() {
+            *popup_modal_option = Some(PopupModal::Error(
+                GuiError::new_standard(
+                    "Invalid URL",
+                    Box::from("Error parsing URL")
                 )
             ));
         // other checks passed, run the search
