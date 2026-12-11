@@ -9,7 +9,7 @@ use reqwest::{
     redirect, StatusCode
 };
 use serde::Deserialize;
-use std::{borrow::Cow, collections::HashMap};
+use std::collections::HashMap;
 use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroize;
